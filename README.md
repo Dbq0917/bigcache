@@ -91,6 +91,25 @@ if entry, err := cache.Get("my-unique-key"); err == nil {
 }
 ```
 
+### `GetWithLoader` (coalesced loading)
+
+Use `GetWithLoader` to avoid cache stampedes when an entry expires and many
+requests miss the cache at once. For a given key, only one caller runs the
+loader function while all concurrent callers wait and receive the same
+result. The loader runs outside of any shard lock, so other keys in the
+shard remain available while a load is in flight. Loader errors are
+propagated to every waiting caller and are never cached. If a value is
+written for the key while a loader is still running (for example via
+`Set`), the loader's stale result does not overwrite the fresher value.
+
+```go
+entry, err := cache.GetWithLoader("my-unique-key", func(key string) ([]byte, error) {
+	// Load the value from your backend; this runs once even under
+	// thousands of concurrent requests for the same key.
+	return backend.Load(key)
+})
+```
+
 ### `LifeWindow` & `CleanWindow`
 
 1. `LifeWindow` is a time. After that time, an entry can be called dead but not deleted.

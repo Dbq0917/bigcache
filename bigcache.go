@@ -21,6 +21,7 @@ type BigCache struct {
 	hash       Hasher
 	config     Config
 	shardMask  uint64
+	flights    *loadGroup
 	close      chan struct{}
 	closeOnce  sync.Once
 }
@@ -88,6 +89,7 @@ func newBigCache(ctx context.Context, config Config, clock clock) (*BigCache, er
 		hash:       config.Hasher,
 		config:     config,
 		shardMask:  uint64(config.Shards - 1),
+		flights:    newLoadGroup(),
 		close:      make(chan struct{}),
 	}
 
@@ -159,6 +161,72 @@ func (c *BigCache) GetWithInfo(key string) ([]byte, Response, error) {
 	hashedKey := c.hash.Sum64(key)
 	shard := c.getShard(hashedKey)
 	return shard.getWithInfo(key, hashedKey)
+}
+
+// GetWithLoader returns the entry for key, loading and caching it via loader
+// when the key is missing.
+//
+// Concurrent requests for the same missing key are coalesced: only one caller
+// runs loader while the others wait and receive the same result. The loader
+// runs outside of any shard lock, so other keys in the shard stay readable
+// and writable while a load is in flight.
+//
+// A loader failure is never cached: every coalesced caller receives the same
+// error and a subsequent request is allowed to retry the load. When a value
+// is written for the key (for example via Set) while a loader is still
+// running, the loader's result does not overwrite the fresher value.
+func (c *BigCache) GetWithLoader(key string, loader LoaderFunc) ([]byte, error) {
+	if len(key) > maxKeyLength {
+		return nil, ErrEntryNotFound
+	}
+	if loader == nil {
+		return nil, errors.New("loader function must not be nil") //nolint:staticcheck // keep style consistent with constructor errors
+	}
+
+	hashedKey := c.hash.Sum64(key)
+	shard := c.getShard(hashedKey)
+
+	// Fast path: the entry is already cached.
+	if entry, err := shard.get(key, hashedKey); err == nil {
+		return entry, nil
+	}
+
+	entry, err, leader := c.flights.do(key, func(string) ([]byte, error) {
+		// Re-check the cache after joining the flight: another caller may have
+		// finished loading (or an explicit Set may have happened) before this
+		// call became the leader.
+		if cached, cachedErr := shard.get(key, hashedKey); cachedErr == nil {
+			return cached, nil
+		}
+		return loader(key)
+	})
+	if err != nil {
+		// Do not cache loader failures; every waiter receives the same error.
+		return nil, err
+	}
+
+	// The flight is over. Prefer whatever is cached now, since a concurrent
+	// Set may have landed while the loader was running; this keeps every
+	// caller (leader and waiters) on the freshest value.
+	if cached, cachedErr := shard.get(key, hashedKey); cachedErr == nil {
+		return cached, nil
+	}
+
+	if !leader {
+		// The leader has not stored its result yet; it is the same value.
+		return entry, nil
+	}
+
+	// Cache the loaded value only if nothing fresher landed in the meantime.
+	// A concurrent Set wins, so a slow loader's stale result cannot overwrite
+	// the newer entry; the fresh cached value is returned instead.
+	if stored, storeErr := shard.setIfAbsent(key, hashedKey, entry); storeErr != nil {
+		return nil, storeErr
+	} else if !stored {
+		return shard.get(key, hashedKey)
+	}
+
+	return entry, nil
 }
 
 // Set saves entry under the key

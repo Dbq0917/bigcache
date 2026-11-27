@@ -159,6 +159,45 @@ func (s *cacheShard) set(key string, hashedKey uint64, entry []byte) error {
 	}
 }
 
+// setIfAbsent stores entry under key only when no live entry exists for the
+// hashed key. The whole check-and-set happens under a single write lock, so a
+// value written by a concurrent Set can never be overwritten by a loader
+// result that was computed against the older state of the shard.
+// It returns true when entry was stored, false when an entry already existed.
+func (s *cacheShard) setIfAbsent(key string, hashedKey uint64, entry []byte) (bool, error) {
+	if len(key) > maxKeyLength {
+		return false, ErrKeyTooLong
+	}
+	currentTimestamp := uint64(s.clock.Epoch())
+
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	if itemIndex := s.hashmap[hashedKey]; itemIndex != 0 {
+		if wrappedEntry, err := s.entries.Get(int(itemIndex)); err == nil && compareKeyFromEntry(wrappedEntry, key) {
+			return false, nil
+		}
+	}
+
+	if !s.cleanEnabled {
+		if oldestEntry, err := s.entries.Peek(); err == nil {
+			s.onEvict(oldestEntry, currentTimestamp, s.removeOldestEntry)
+		}
+	}
+
+	w := wrapEntry(currentTimestamp, hashedKey, key, entry, &s.entryBuffer)
+
+	for {
+		if index, err := s.entries.Push(w); err == nil {
+			s.hashmap[hashedKey] = uint64(index)
+			return true, nil
+		}
+		if s.removeOldestEntry(NoSpace) != nil {
+			return false, errors.New("entry is bigger than max shard size")
+		}
+	}
+}
+
 func (s *cacheShard) addNewWithoutLock(key string, hashedKey uint64, entry []byte) error {
 	currentTimestamp := uint64(s.clock.Epoch())
 
